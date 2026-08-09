@@ -149,17 +149,66 @@ shell's Wallpaper Engine scaling choice") — its first verification run hit exa
 (`Components/Settings.qml` and `noMatugen/Settings.qml`); a missing declaration reads `undefined`
 with nothing logged.
 
+### The greeter staging directory
+
+**The greeter's mutable files live in `/var/lib/imi-sddm-theme`, owned by the user and group
+`sddm` at mode `2750`, and the installed theme reaches them through four symlinks**
+(`Components/Settings.qml`, `Components/Colors.qml`, `Themes/ii-sddm.conf`, `Backgrounds`). The
+apply scripts run **as the user** and publish with temp-file-then-`rename(2)`; nothing in the hot
+path escalates, and there is no sudoers rule any more. (feat(apply): publish to user-owned staging
+instead of copying as root.)
+
+**The setgid bit is load-bearing, not decoration.** The user is not a member of the `sddm` group
+and cannot `chgrp` into it, so without `2750` every file the hot path writes carries the user's
+primary group and the greeter cannot read it — a staging directory that looks correct and a login
+screen with no background. `check.sh` asserts the mode explicitly for this reason.
+
+**Severity is not uniform across the four links, and the install ordering depends on that.**
+`Components/Settings.qml` and `Components/Colors.qml` are registered singletons: dangling means the
+greeter's QML fails to import, which is no graphical login. `Themes/ii-sddm.conf` is
+potentially login-breaking. `Backgrounds` dangling is cosmetic — `Image.Error` and the fallback
+colour, which is what a missing background has always done. So the three *files* are swapped with
+`rename(2)` (atomic: a file is replaced by a symlink with no instant where the name fails to
+resolve), while the *directory* swap, which cannot be atomic because `rename` refuses to clobber a
+non-empty directory, is confined to the one link whose failure is cosmetic. **Never put the
+critical pair behind a directory swap.** (feat(setup): create the staging dir and link the theme
+into it.)
+
+Ordering is the same rule the legacy-name migration follows — replacement first, repoint second,
+delete last. `setup.sh` populates staging from the *currently installed* theme (captured before
+`install_theme` wipes it) so migrating is pixel-identical rather than a revert to factory colours;
+`uninstall.sh` refuses to remove staging while the theme directory survives, because `remove_theme`
+deliberately keeps the theme when a config still names it, and deleting staging underneath it would
+turn that cosmetic outcome into a dangling critical symlink. (feat(uninstall): remove staging, but
+only once nothing links into it.)
+
+**A wiped staging is the one new login-breaking state this design introduces**, so it is engineered
+against: a root-owned `factory/` copy in the theme plus a `tmpfiles.d` snippet whose `C` entries
+restore it only when missing. `systemd-tmpfiles-setup` runs before display managers.
+
+**All three modes publish to staging.** matugen-only could not keep calling the root apply directly
+— the sudoers rule cannot retire while any mode escalates — so it grew the same gated sync wrapper,
+minus `generate_settings.py`. (feat(modes): convert matugen-only and no-matugen to staging too.)
+
+`tests/test_staging_publish.py` drives all three real apply scripts against a scratch staging dir
+via `IMI_SDDM_STAGING` / `IMI_SDDM_USER_HOME`, pinning: no escalation anywhere, `0640` on published
+files, the background published before the conf that names it, and stale backgrounds pruned.
+
 ### The sync pipeline
 
 **`sddm-theme-sync.sh` is the single entry point for refreshing the greeter, and every trigger goes
 through it** — matugen's post_hook and the hub's `GreeterSync` observer alike (see the hub spec
 `docs/superpowers/specs/2026-08-05-reactive-greeter-sync-design.md`). It generates, fingerprints
 what the greeter consumes (the generated QML plus the derived still's mtime+size identity), and
-escalates to the root apply **only on a real change**, stamping only after a successful apply so a
-failure is retried rather than recorded (see the introducing commit, subject "feat(sync): one gated
-entry point for every greeter trigger"). Do not add a new trigger that calls `generate_settings.py`
-or `sudo …/sddm-theme-apply.sh` directly: bypassing the gate puts a root copy in whatever hot path
-you are wiring, and bypassing the wrapper forks the fingerprint state. The gate is what makes
+runs the apply **only on a real change**. The gate outlived the root hop it was built around: a
+spurious apply now costs renames into staging rather than a privileged copy, but it is still what
+keeps every matugen run and every observed config leaf from re-cutting video frames on no change
+(see the introducing commit, subject "feat(sync): one gated entry point for every greeter
+trigger"). Retry-on-failure needs no bookkeeping now — `set -e` plus the stamp as the last
+statement is the whole story, and `tests/test_sync_gate.py` pins that ordering so the
+simplification cannot rot into recording failures as done. Do not add a new trigger that calls
+`generate_settings.py` or the apply script directly: bypassing the wrapper forks the fingerprint
+state. The gate is what makes
 generous observation affordable — hub-side rule: observe the input that changed, never borrow an
 unrelated trigger.
 
