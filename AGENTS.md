@@ -71,7 +71,18 @@ ref, which is a pin that works until someone deletes the branch. The hub's
 The installed theme is `imi-sddm-theme`. It used to be `ii-sddm-theme`, and `setup.sh` carries a
 migration that renames an existing install and repoints every `Current=` at it. Anything that
 hardcodes a theme name or a `~/.config/<name>` path must agree with that migration — several files
-were missed by the original rename, so check rather than assume.
+were missed by the original rename, and three more were still wrong months later, so
+`tests/lint_theme_name_paths.py` now fails on any *shipped* file naming the old directory
+(`setup.sh`, `uninstall.sh` and `check.sh` are exempt: naming it is their job).
+
+The three it caught are worth knowing, because the worst of them was invisible: **line 5 of
+`Colors.qml` is the apply script's last-resort wallpaper path** (read by its own `sed -n '5p'`),
+and it named the pre-rename directory. In the ii-matugen mode that only surfaces once every other
+source has failed — but **matugen-only ships no `generate_settings.py`**, so before matugen has
+ever substituted `{{image}}` into `SddmColors.qml`, that line is the only wallpaper source that
+mode has, and it resolved to nothing. The lint also asserts the path names a file this repo
+actually ships, since a correctly-spelled path to a missing file fails just as quietly.
+(fix(theme): point the default wallpaper fallback at the current config dir.)
 
 ## The things that actually bite
 
