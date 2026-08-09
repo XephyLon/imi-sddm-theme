@@ -16,6 +16,8 @@ separate defects below shipped behind a pin nobody noticed was old.
 
 ## [Unreleased]
 
+## [0.3.1] — 2026-08-09
+
 ### Fixed
 - **The last-resort wallpaper fallback pointed at a directory that has not
   existed since the rename.** Line 5 of the shipped `Colors.qml` is the path
