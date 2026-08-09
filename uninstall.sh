@@ -39,6 +39,10 @@ readonly SUDOERS_FILE="/etc/sudoers.d/sddm-theme-${USERNAME}"
 # sudoers rule above names it NOPASSWD and sudo matches by path; the legacy
 # location is where it used to sit, inside the user's own config directory.
 readonly PRIV_SCRIPT_DIR="/usr/local/lib/${THEME_NAME}"
+# The greeter's staging directory and the rule that recreates it. Both are
+# removed only after the theme that links into them is gone - see remove_staging.
+readonly STAGING_DIR="${STAGING_DIR:-/var/lib/${THEME_NAME}}"
+readonly TMPFILES_SNIPPET="${TMPFILES_SNIPPET:-/usr/lib/tmpfiles.d/${THEME_NAME}.conf}"
 readonly LEGACY_APPLY_SCRIPT="${HYPR_THEME_SCRIPTS_DEST}/sddm-theme-apply.sh"
 
 readonly FONTS_DIR="/usr/share/fonts/ii-sddm-theme-fonts"
@@ -340,6 +344,37 @@ remove_matugen_conf() {
 
 # === REMOVE SUDOERS ===
 
+remove_staging() {
+    log_step "Removing the greeter staging directory"
+
+    # DELETE LAST, and conditionally. remove_theme deliberately refuses to
+    # delete the theme while an SDDM config still names it - in that case the
+    # theme directory survives, and its Components/Settings.qml is still a
+    # symlink into staging. Removing staging underneath it would convert a
+    # cosmetic "theme is still installed" state into a dangling critical
+    # symlink, which is the no-graphical-login failure this whole file is
+    # careful about. So staging goes only once nothing references it.
+    if [[ -d "${SDDM_THEME_DEST}" ]]; then
+        log_warn "Theme directory still present at ${SDDM_THEME_DEST}; keeping ${STAGING_DIR} so its symlinks do not dangle."
+        log_info "Resolve the reference reported above, re-run this uninstaller, and staging will be removed then."
+        return 0
+    fi
+
+    # The tmpfiles rule first: it exists to recreate staging, so removing
+    # staging while the rule survives means the next boot puts it back.
+    if sudo test -f "${TMPFILES_SNIPPET}"; then
+        sudo rm -f "${TMPFILES_SNIPPET}"
+        log_ok "Removed ${TMPFILES_SNIPPET}"
+    fi
+
+    if sudo test -d "${STAGING_DIR}"; then
+        sudo rm -rf "${STAGING_DIR}"
+        log_ok "Removed ${STAGING_DIR}"
+    else
+        log_info "No staging directory to remove."
+    fi
+}
+
 remove_sudoers() {
     log_step "Removing sudoers rule"
 
@@ -360,8 +395,11 @@ remove_sudoers() {
         log_ok "Removed ${PRIV_SCRIPT_DIR}"
     fi
 
-    # Installs predating the move kept the apply script inside the user's config
-    # directory, which is what made the rule an escalation in the first place.
+    # Kept permanently, even though nothing installed by this version creates a
+    # sudoers rule or a root-owned script: this is what cleans up installs made
+    # before the staging change, and an uninstaller has to remove artifacts it
+    # no longer creates. The in-home path below is where the apply script lives
+    # again now, so this doubles as its removal.
     if [[ -f "${LEGACY_APPLY_SCRIPT}" ]]; then
         rm -f "${LEGACY_APPLY_SCRIPT}"
         log_ok "Removed ${LEGACY_APPLY_SCRIPT} (pre-move install)"
@@ -382,6 +420,8 @@ main() {
     remove_fonts
     remove_matugen_conf
     remove_sudoers
+    # After remove_theme, so nothing links into staging when it goes.
+    remove_staging
 
     local msg=" Uninstallation completed successfully "
     local width=${#msg}
