@@ -4,10 +4,17 @@
 sddm-theme-sync.sh is the single entry point every trigger calls - matugen's
 post_hook and the hub's GreeterSync observer. It generates Settings.qml,
 fingerprints what the greeter consumes (the generated QML plus the derived
-still's identity), and escalates to the privileged apply only when the
-fingerprint changed. These run the REAL wrapper against a sandbox: env
-overrides point it at a scratch dir, and `sudo` is a stub that records
-instead of acting, so the tests hold in CI where there is no sudoers rule.
+still's identity), and runs the apply only when the fingerprint changed.
+
+The gate outlived the root hop it was built around. Its consequence shrank -
+a spurious apply is now a few renames into user-owned staging rather than a
+root copy onto /usr/share - but it is still what keeps every matugen run and
+every observed config leaf from re-cutting video frames on no change, so
+every behaviour below is pinned exactly as before.
+
+These run the REAL wrapper against a sandbox: env overrides point it at a
+scratch dir and at a recording stub in place of the apply script, so nothing
+privileged is involved and the tests hold anywhere.
 """
 import os
 import shutil
@@ -30,10 +37,10 @@ src.joinpath("Settings.qml").write_text(
 src.joinpath("Colors.qml").write_text("// colors\\n")
 """
 
-SUDO_STUB = """\
+APPLY_STUB = """\
 #!/usr/bin/env bash
-echo "APPLY: $*" >> "$SUDO_LOG"
-[ -f "$SUDO_FAIL" ] && exit 1 || exit 0
+echo "APPLY: $*" >> "$APPLY_LOG"
+[ -f "$APPLY_FAIL" ] && exit 1 || exit 0
 """
 
 
@@ -45,10 +52,10 @@ class SyncGateTests(unittest.TestCase):
         (self.tmp / "bin").mkdir()
         (self.tmp / "stills").mkdir()
         (self.tmp / "src/generate_settings.py").write_text(FAKE_GENERATOR)
-        sudo = self.tmp / "bin/sudo"
-        sudo.write_text(SUDO_STUB)
-        sudo.chmod(0o755)
-        self.log = self.tmp / "sudo.log"
+        self.apply = self.tmp / "bin/apply.sh"
+        self.apply.write_text(APPLY_STUB)
+        self.apply.chmod(0o755)
+        self.log = self.tmp / "apply.log"
 
     def run_wrapper(self, proj="111", scaling="fill", fail_apply=False):
         fail = self.tmp / "fail"
@@ -59,9 +66,9 @@ class SyncGateTests(unittest.TestCase):
         env = {**os.environ,
                "PATH": f"{self.tmp / 'bin'}:{os.environ['PATH']}",
                "IMI_SDDM_SRC": str(self.tmp / "src"),
-               "IMI_SDDM_APPLY": "/nonexistent/apply",
+               "IMI_SDDM_APPLY": str(self.apply),
                "IMI_SDDM_STILLS": str(self.tmp / "stills"),
-               "SUDO_LOG": str(self.log), "SUDO_FAIL": str(fail),
+               "APPLY_LOG": str(self.log), "APPLY_FAIL": str(fail),
                "FAKE_PROJ": proj, "FAKE_SCALING": scaling}
         return subprocess.run(["bash", str(WRAPPER)], env=env,
                               capture_output=True, text=True)
@@ -110,13 +117,26 @@ class SyncGateTests(unittest.TestCase):
         self.run_wrapper()
         self.assertEqual(self.applies(), 2)
 
-    def test_the_wrapper_never_calls_the_apply_directly(self):
-        # The privilege boundary: root is reached through sudo and the
-        # path-matched rule, nothing else.
+    def test_the_wrapper_does_not_escalate_at_all(self):
+        # The inversion of the old privilege-boundary test. Publishing now
+        # happens in a staging directory the user owns, so the hot path must
+        # contain no escalation of any kind - a `sudo` creeping back in here
+        # would restore the standing NOPASSWD grant this change removed.
         code = "\n".join(l for l in WRAPPER.read_text().splitlines()
                          if not l.lstrip().startswith("#"))
-        self.assertIn('sudo "$APPLY"', code)
+        self.assertIn('bash "$APPLY"', code)
+        self.assertNotIn("sudo", code)
         self.assertNotIn("pkexec", code)
+
+    def test_a_failed_apply_leaves_no_stamp_without_extra_bookkeeping(self):
+        # Q8 simplified: there is no stamp-after-success dance any more, just
+        # `set -e` and the stamp as the last statement. Pinned because the
+        # simplification is only safe while that ordering holds - moving the
+        # stamp above the apply would silently record failures as done.
+        code = "\n".join(l for l in WRAPPER.read_text().splitlines()
+                         if not l.lstrip().startswith("#") and l.strip())
+        self.assertIn("set -euo pipefail", code)
+        self.assertLess(code.index('bash "$APPLY"'), code.index('> "$STAMP"'))
 
 
 if __name__ == "__main__":

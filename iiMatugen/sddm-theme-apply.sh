@@ -1,66 +1,75 @@
 #!/usr/bin/env bash
-
+# Resolve the greeter's wallpaper and publish it, with the palette and the
+# generated settings, into the staging directory the greeter reads.
+#
+# Runs entirely AS THE USER. This script used to be installed root-owned under
+# /usr/local/lib and invoked through a NOPASSWD sudoers rule, because its job
+# was copying onto /usr/share. It no longer copies anywhere privileged: the
+# installed theme's four mutable names are symlinks into a staging directory
+# owned by the user and group-readable by sddm, so publishing a new wallpaper
+# is a few renames in a directory the user already owns.
+#
+# What that bought, and why the shape below still matters:
+#   - ffmpeg no longer parses a user-controlled video AS ROOT on every
+#     wallpaper switch, and neither does the python that reads project.json;
+#   - the standing NOPASSWD grant is gone, along with the path-ownership walks
+#     setup.sh and check.sh needed to keep it from becoming NOPASSWD: ALL;
+#   - the old "reject symlinked sources" rule is gone with the threat it
+#     guarded. It defended the ROOT copier against being steered through a
+#     link. The copier is now the user writing into their own directory, and
+#     the installed theme deliberately contains symlinks.
+#
+# Every write into staging is atomic: a temp file in the same directory, then
+# rename(2) over the real name. The greeter can start at any moment, including
+# mid-sync, and must see either the whole old file or the whole new one.
 set -euo pipefail
-
-# --- Security: Validate and sanitize paths ---
-validate_path() {
-    local path="$1"
-    local description="$2"
-
-    # Check if path exists
-    if [ ! -e "$path" ]; then
-        echo "Error: $description not found: $path" >&2
-        return 1
-    fi
-
-    # Check if it's a symbolic link (security risk)
-    if [ -L "$path" ]; then
-        echo "Error: $description is a symbolic link (not allowed): $path" >&2
-        return 1
-    fi
-
-    # Resolve to absolute path
-    realpath "$path"
-}
 
 # --- Local user name ---
 REAL_USER="${SUDO_USER:-$USER}"
-USER_HOME="$(eval echo "~$REAL_USER")"
+# Overridable for the same reason SDDM_THEMES_DIR and friends are in setup.sh:
+# `eval echo ~$REAL_USER` reads /etc/passwd and ignores $HOME, so without a
+# seam the tests below cannot drive this script without pointing it at the
+# developer's real config directory.
+USER_HOME="${IMI_SDDM_USER_HOME:-$(eval echo "~$REAL_USER")}"
 
-# Validate USER_HOME
 if [ -z "$USER_HOME" ] || [ ! -d "$USER_HOME" ]; then
     echo "Error: invalid user home directory" >&2
     exit 1
 fi
 
 # --- Directories ---
-# This script is installed ROOT-OWNED, outside the user's home, because a
-# sudoers rule names it NOPASSWD and sudo matches by PATH, not by owner: a rule
-# pointing at a user-writable file is functionally NOPASSWD: ALL. So the script's
-# own location is deliberately NOT where its data lives - every input below is
-# read from $SRC (the user's config dir) rather than from alongside the script.
-# Do not reintroduce a SCRIPT_DIR-relative read here.
-# Must match THEME_NAME in setup.sh. This script is what actually copies the
-# user's wallpaper, Colors.qml and Settings.qml into the installed theme, so a
-# stale name here means a successful-looking install that never applies anything
-# (it was left at the pre-fork name through the becaa77 rename).
+# Must match THEME_NAME in setup.sh. A stale name here is a successful-looking
+# install that never applies anything (it was left at the pre-fork name through
+# the becaa77 rename).
 THEME_NAME="${THEME_NAME:-imi-sddm-theme}"
 SRC="$USER_HOME/.config/$THEME_NAME"
-DEST="/usr/share/sddm/themes/$THEME_NAME"
+# The staging directory: owner <user>, group sddm, mode 2750. The setgid bit is
+# load-bearing - the user is not a member of the sddm group and cannot chgrp
+# into it, so without it every file written here would carry the user's primary
+# group and be unreadable by the greeter. Overridable so the tests can drive
+# the real script against a tempdir.
+STAGING="${IMI_SDDM_STAGING:-/var/lib/$THEME_NAME}"
 
 # --- QML Sources ---
 COLORS_QML_SOURCE="$SRC/Colors.qml"
 SETTINGS_QML_SOURCE="$SRC/Settings.qml"
 
-# Validate source directory
 if [ ! -d "$SRC" ]; then
     echo "Error: source directory not found: $SRC" >&2
     exit 1
 fi
 
-# Validate destination parent directory
-if [ ! -d "$(dirname "$(dirname "$DEST")")" ]; then
-    echo "Error: invalid destination directory: $DEST" >&2
+# Staging is created by setup.sh as root, once. Its absence is not something
+# this script can fix (it cannot chgrp into the sddm group), and writing the
+# files somewhere else would leave the greeter reading dangling symlinks, so
+# fail loudly rather than half-publishing.
+if [ ! -d "$STAGING" ]; then
+    echo "Error: staging directory not found: $STAGING" >&2
+    echo "Re-run the theme's setup.sh to recreate it." >&2
+    exit 2
+fi
+if [ ! -w "$STAGING" ]; then
+    echo "Error: staging directory is not writable by $REAL_USER: $STAGING" >&2
     exit 2
 fi
 
@@ -102,8 +111,7 @@ if [ -f "$SETTINGS_QML_SOURCE" ]; then
     we_still="$(we_field activePreview)"
     # The shell caches a full-resolution still of the active project - it grabs
     # it off the live Wallpaper Engine surface, which it can do because the
-    # renderer is embedded in the shell process; this script runs as root
-    # through sudo and has neither a GPU session nor the shell to ask.
+    # renderer is embedded in the shell process.
     #
     # DERIVED from activeProject, deliberately not read from a field. A stored
     # path is what immaterial-impulse#103 was about: nothing rewrote it, so it
@@ -113,17 +121,16 @@ if [ -f "$SETTINGS_QML_SOURCE" ]; then
     # cannot disagree with that project - there is nothing to go stale.
     #
     # Absent is normal, not an error: no still exists until the wallpaper has
-    # been applied at least once since the shell gained this, a stock Quickshell
-    # build has no Wallpaper Engine module and never grabs one, and the greeter
-    # falls back to the preview below in both cases.
+    # been applied at least once since the shell gained this, and a stock
+    # Quickshell build has no Wallpaper Engine module and never grabs one.
     #
-    # $HOME/.cache is assumed rather than XDG_CACHE_HOME resolved: sudo's
-    # env_reset means the user's environment is not visible here, so a custom
-    # XDG_CACHE_HOME simply misses and falls back to the preview.
+    # Now that this runs as the user, XDG_CACHE_HOME is actually visible - the
+    # old sudo env_reset meant a custom cache dir simply missed and fell back
+    # to the preview.
     we_project="$(we_field activeProject)"
     we_native=""
     if [ -n "$we_project" ]; then
-        we_native="$USER_HOME/.cache/quickshell/wallpaperengine-stills/$we_project.png"
+        we_native="${XDG_CACHE_HOME:-$USER_HOME/.cache}/quickshell/wallpaperengine-stills/$we_project.png"
     fi
     we_dir="${we_dir/#\~/$USER_HOME}"
     we_still="${we_still/#\~/$USER_HOME}"
@@ -143,8 +150,8 @@ try:
 except Exception:
     pass' "$we_dir/project.json" 2>/dev/null || true)"
         if [ -n "$we_file" ] && [ -f "$we_dir/$we_file" ]; then
-            # This is copied onto the root filesystem under /usr/share, so cap it.
-            # A multi-hundred-megabyte login background is a bad trade when a
+            # Staging lives on the root filesystem, so the cap still applies. A
+            # multi-hundred-megabyte login background is a bad trade when a
             # still of the same wallpaper costs a few hundred kilobytes.
             we_size="$(stat -c%s "$we_dir/$we_file" 2>/dev/null || echo 0)"
             if [ "$we_size" -le "${IMI_SDDM_MAX_VIDEO_BYTES:-104857600}" ]; then
@@ -164,9 +171,8 @@ except Exception:
                 # wallpaper's own resolution, and the greeter scales to fit.
                 # JPEG, not PNG: at 5120x1440 a lossless frame is ~6.4 MiB
                 # against ~1 MiB at -q:v 2, and the source is a photographic
-                # render where the difference is not visible. It also keeps the
-                # background comparable in size to the preview it replaces.
-                WE_FRAME_TEMP="/tmp/sddm_we_frame_$$.jpg"
+                # render where the difference is not visible.
+                WE_FRAME_TEMP="$(mktemp -t sddm_we_frame_XXXXXX.jpg)"
                 if ffmpeg -y -i "$we_dir/$we_file" -ss 00:00:01.000 -vframes 1 \
                         -q:v 2 "$WE_FRAME_TEMP" >/dev/null 2>&1 && [ -s "$WE_FRAME_TEMP" ]; then
                     WALLPAPER_PATH="$WE_FRAME_TEMP"
@@ -211,24 +217,25 @@ if [ -z "$WALLPAPER_PATH" ]; then
     fi
 fi
 
-# Final check
 if [ -z "$WALLPAPER_PATH" ]; then
     echo "Error: Could not extract wallpaper path from Settings.qml or Colors.qml." >&2
     exit 4
 fi
 
-# Expand ~ to home dir
 WALLPAPER_PATH="${WALLPAPER_PATH/#\~/$USER_HOME}"
 
-# Convert relative to absolute if needed
 if [[ "$WALLPAPER_PATH" != /* ]]; then
     WALLPAPER_PATH="$SRC/$WALLPAPER_PATH"
 fi
 
-# Validate wallpaper file
-if ! WALLPAPER_PATH=$(validate_path "$WALLPAPER_PATH" "wallpaper"); then
+# Resolve, but no longer reject symlinks: the link-following threat belonged to
+# the root copier that no longer exists. A user pointing their own wallpaper at
+# their own symlink is not an attack on anything.
+if [ ! -e "$WALLPAPER_PATH" ]; then
+    echo "Error: wallpaper not found: $WALLPAPER_PATH" >&2
     exit 5
 fi
+WALLPAPER_PATH="$(realpath "$WALLPAPER_PATH")"
 
 if [ ! -f "$WALLPAPER_PATH" ]; then
     echo "Error: wallpaper is not a regular file: $WALLPAPER_PATH" >&2
@@ -258,68 +265,88 @@ if [ "$IS_IMAGE" = false ] && [ "$IS_VIDEO" = false ]; then
     exit 6
 fi
 
-# --- Modify ii-sddm.conf dynamically ---
 CONF_FILE="$SRC/ii-sddm.conf"
 if [ ! -f "$CONF_FILE" ]; then
     echo "Error: ii-sddm.conf not found in $SRC" >&2
     exit 9
 fi
 
-if [ "$IS_IMAGE" = true ]; then
-    sed -i -E \
-        -e "s|^BackgroundPlaceholder=\"[^\"]*\"|BackgroundPlaceholder=\"\"|" \
-        -e "s|^Background=\"Backgrounds/background\.[^\"]+\"|Background=\"Backgrounds/${BACKGROUND_FILENAME}\"|" \
-        "$CONF_FILE"
-else
-    # Se è un video, generiamo una miniatura temporanea come placeholder
-    PLACEHOLDER_FILENAME="placeholder.png"
-    PLACEHOLDER_TEMP="/tmp/sddm_placeholder_$$.png"
-    ffmpeg -y -i "$WALLPAPER_PATH" -ss 00:00:01.000 -vframes 1 "$PLACEHOLDER_TEMP" >/dev/null 2>&1 || {
-        echo "Error: failed to generate thumbnail with ffmpeg" >&2
-        exit 10
-    }
-    sed -i -E \
-        -e "s|^BackgroundPlaceholder=\"[^\"]*\"|BackgroundPlaceholder=\"Backgrounds/${PLACEHOLDER_FILENAME}\"|" \
-        -e "s|^Background=\"Backgrounds/background\.[^\"]+\"|Background=\"Backgrounds/${BACKGROUND_FILENAME}\"|" \
-        "$CONF_FILE"
-fi
-
-# --- Validate required files ---
-REQUIRED_FILES=(
-    "$COLORS_QML_SOURCE"
-    "$SETTINGS_QML_SOURCE"
-    "$CONF_FILE"
-)
-
-for file in "${REQUIRED_FILES[@]}"; do
+for file in "$COLORS_QML_SOURCE" "$SETTINGS_QML_SOURCE" "$CONF_FILE"; do
     if [ ! -f "$file" ]; then
         echo "Error: required file not found: $file" >&2
         exit 7
     fi
-    if [ -L "$file" ]; then
-        echo "Error: required file is a symbolic link (not allowed): $file" >&2
-        exit 8
-    fi
 done
 
-# --- Copy to destination ---
-
-sudo mkdir -p -m 755 "$DEST/Components"
-sudo mkdir -p -m 755 "$DEST/Backgrounds"
-sudo mkdir -p -m 755 "$DEST/Themes"
-
-sudo cp --no-dereference --preserve=mode,timestamps "$COLORS_QML_SOURCE" "$DEST/Components/Colors.qml"
-sudo cp --no-dereference --preserve=mode,timestamps "$SETTINGS_QML_SOURCE" "$DEST/Components/Settings.qml"
-sudo cp --no-dereference --preserve=mode,timestamps "$WALLPAPER_PATH" "$DEST/Backgrounds/$BACKGROUND_FILENAME"
-sudo cp --no-dereference --preserve=mode,timestamps "$CONF_FILE" "$DEST/Themes/ii-sddm.conf"
-
+PLACEHOLDER_FILENAME="placeholder.png"
+PLACEHOLDER_TEMP=""
 if [ "$IS_VIDEO" = true ]; then
-    sudo cp --no-dereference --preserve=mode,timestamps "$PLACEHOLDER_TEMP" "$DEST/Backgrounds/$PLACEHOLDER_FILENAME"
-    rm -f "$PLACEHOLDER_TEMP"
+    PLACEHOLDER_TEMP="$(mktemp -t sddm_placeholder_XXXXXX.png)"
+    ffmpeg -y -i "$WALLPAPER_PATH" -ss 00:00:01.000 -vframes 1 "$PLACEHOLDER_TEMP" >/dev/null 2>&1 || {
+        echo "Error: failed to generate thumbnail with ffmpeg" >&2
+        exit 10
+    }
 fi
 
-# The frame cut from an oversized Wallpaper Engine video, once copied in.
+# --- Publish into staging, atomically ---
+#
+# Each file is written beside its destination and renamed over it. Same
+# directory means the same filesystem, which is what makes rename(2) atomic;
+# a greeter starting mid-sync sees the old file or the new one, never a
+# half-copied background. 0640 rather than 0644: the 2750 directory already
+# blocks others, and Settings.qml carries every flattened config key.
+publish() {
+    local source="$1" name="$2" dir="${3:-$STAGING}"
+    local tmp="$dir/.$name.tmp.$$"
+    cp --no-dereference --preserve=timestamps "$source" "$tmp"
+    chmod 640 "$tmp"
+    mv -f "$tmp" "$dir/$name"
+}
+
+mkdir -p "$STAGING/Backgrounds"
+
+# The conf is generated and renamed rather than edited in place: a `sed -i` on
+# the published file is a window where the greeter can read a conf that names a
+# background not yet written.
+CONF_TEMP="$(mktemp -t sddm_conf_XXXXXX.conf)"
+if [ "$IS_IMAGE" = true ]; then
+    sed -E \
+        -e "s|^BackgroundPlaceholder=\"[^\"]*\"|BackgroundPlaceholder=\"\"|" \
+        -e "s|^Background=\"Backgrounds/background\.[^\"]+\"|Background=\"Backgrounds/${BACKGROUND_FILENAME}\"|" \
+        "$CONF_FILE" > "$CONF_TEMP"
+else
+    sed -E \
+        -e "s|^BackgroundPlaceholder=\"[^\"]*\"|BackgroundPlaceholder=\"Backgrounds/${PLACEHOLDER_FILENAME}\"|" \
+        -e "s|^Background=\"Backgrounds/background\.[^\"]+\"|Background=\"Backgrounds/${BACKGROUND_FILENAME}\"|" \
+        "$CONF_FILE" > "$CONF_TEMP"
+fi
+
+# Background first, conf last: the conf is what names the background, so
+# publishing it before its target exists is the one ordering that can show the
+# greeter a name that resolves to nothing.
+publish "$WALLPAPER_PATH" "$BACKGROUND_FILENAME" "$STAGING/Backgrounds"
+if [ "$IS_VIDEO" = true ]; then
+    publish "$PLACEHOLDER_TEMP" "$PLACEHOLDER_FILENAME" "$STAGING/Backgrounds"
+fi
+publish "$COLORS_QML_SOURCE" "Colors.qml"
+publish "$SETTINGS_QML_SOURCE" "Settings.qml"
+publish "$CONF_TEMP" "ii-sddm.conf"
+
+# Backgrounds accumulate: a switch from a .png wallpaper to a .jpg one leaves
+# background.png behind, and the conf now names neither it nor anything else
+# stale. Prune every background that is not the one just published, so staging
+# does not grow a copy of every wallpaper the user has ever set.
+for old in "$STAGING/Backgrounds"/background.*; do
+    [ -e "$old" ] || continue
+    [ "$(basename "$old")" = "$BACKGROUND_FILENAME" ] && continue
+    rm -f "$old"
+done
+if [ "$IS_VIDEO" = false ]; then
+    rm -f "$STAGING/Backgrounds/$PLACEHOLDER_FILENAME"
+fi
+
+rm -f "$CONF_TEMP"
+[ -n "$PLACEHOLDER_TEMP" ] && rm -f "$PLACEHOLDER_TEMP"
 [ -n "${WE_FRAME_TEMP:-}" ] && rm -f "$WE_FRAME_TEMP"
 
-sudo chmod 644 "$DEST/Components/Colors.qml" "$DEST/Components/Settings.qml" "$DEST/Backgrounds/$BACKGROUND_FILENAME" "$DEST/Themes/ii-sddm.conf"
-[ "$IS_VIDEO" = true ] && sudo chmod 644 "$DEST/Backgrounds/$PLACEHOLDER_FILENAME"
+exit 0

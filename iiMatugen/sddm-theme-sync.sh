@@ -7,14 +7,29 @@
 # exists so that observation can be generous: a trigger that turns out to be
 # spurious costs a hash comparison here, not a root copy onto /usr/share.
 #
-# Runs entirely as the user except the final sudo, which fires only when the
-# fingerprint of what the greeter actually consumes has changed. The stamp is
-# written only after a successful apply, so a failed apply is retried by the
-# next trigger instead of being recorded as done.
+# Runs entirely as the user. The apply it calls no longer escalates: the
+# greeter's mutable files live in a staging directory the user owns and the
+# sddm group reads, so publishing is a few renames rather than a root copy
+# onto /usr/share.
+#
+# The gate survives the root hop's removal. Its consequence shrank - a
+# spurious apply now costs renames rather than a privileged copy - but it is
+# still what stops every matugen run and every observed config leaf from
+# re-cutting video frames and rewriting multi-megabyte backgrounds on no
+# change. Cheap write-avoidance, which is what made generous observation
+# affordable in the first place.
+#
+# `set -e` is what keeps a failed apply from being recorded: the stamp write
+# below is simply the last statement, so it is never reached unless the apply
+# returned 0. No separate stamp-after-success bookkeeping is needed now that
+# the failure modes have collapsed to disk-full-class errors.
 set -euo pipefail
 
 SRC="${IMI_SDDM_SRC:-$HOME/.config/imi-sddm-theme}"
-APPLY="${IMI_SDDM_APPLY:-/usr/local/lib/imi-sddm-theme/sddm-theme-apply.sh}"
+# Alongside this wrapper in the user's config dir. The apply script used to
+# live root-owned under /usr/local/lib because a sudoers rule named it by
+# path; with the rule gone there is no reason for it to sit outside $HOME.
+APPLY="${IMI_SDDM_APPLY:-$SRC/sddm-theme-apply.sh}"
 STILLS="${IMI_SDDM_STILLS:-$HOME/.cache/quickshell/wallpaperengine-stills}"
 STAMP="$SRC/.last-applied"
 
@@ -53,5 +68,5 @@ if [ "$new" = "$old" ]; then
     exit 0
 fi
 
-sudo "$APPLY"
+bash "$APPLY"
 printf '%s\n' "$new" > "$STAMP"
