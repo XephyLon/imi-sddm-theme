@@ -59,7 +59,12 @@ in the hub at `sdata/subcmd-install/5.sddm-theme.sh` as `SDDM_REF`, and is dupli
 they matched** — if you change one, change both, and the hub has a test pinning them
 (`dots/.config/quickshell/imi/tests/test_sddm_theme_source.py`).
 
-This repo has **no tags**, so it can only be pinned by SHA — the mode that goes stale invisibly.
+Releases are tagged (`v0.2.0` onwards), but the hub pins **the SHA of the release commit**, not the
+tag: its `test_sddm_theme_source.py` requires a 40-char SHA so no moving ref can change the theme
+under a pinned release. **Read that SHA off `main` after merging, never off the branch you merged**
+— this repo merges with rebase, so the head you tested is rewritten and survives only on the branch
+ref, which is a pin that works until someone deletes the branch. The hub's
+`test_sddm_pin_reachable.py` fails on a pin that is not an ancestor of `main`.
 
 ### Theme name
 

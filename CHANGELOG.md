@@ -8,11 +8,15 @@ which pins the revision it installs as `SDDM_REF` (in both
 `sdata/subcmd-install/5.sddm-theme.sh` and `sdata/subcmd-uninstall/0.run.sh`).
 Nothing here reaches a user until that pin moves.
 
-Until this file existed the repo had **no tags at all**, so it could only be
-pinned by SHA — the mode that goes stale invisibly, and did: three separate
-defects below shipped behind a pin nobody noticed was old.
+Releases are tagged (`v0.2.0` onwards), and the hub pins **the SHA of the
+release commit** rather than the tag itself — its `test_sddm_theme_source.py`
+requires a 40-char SHA so a moving ref can never change the theme under a
+pinned release. Before tagging existed, pins went stale invisibly: three
+separate defects below shipped behind a pin nobody noticed was old.
 
 ## [Unreleased]
+
+## [0.3.0] — 2026-08-09
 
 ### Changed
 - **Root is out of the greeter's hot path.** Refreshing the login screen used
