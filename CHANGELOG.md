@@ -14,6 +14,47 @@ defects below shipped behind a pin nobody noticed was old.
 
 ## [Unreleased]
 
+### Changed
+- **Root is out of the greeter's hot path.** Refreshing the login screen used
+  to end in `sudo sddm-theme-apply.sh` — a root script that grepped
+  user-controlled QML, ran python over a user-controlled `project.json`, and
+  ran **ffmpeg as root over a user-controlled video** on every wallpaper
+  switch, backed by a standing NOPASSWD sudoers rule. It now writes into
+  `/var/lib/imi-sddm-theme`, a staging directory owned by the user and readable
+  by the `sddm` group, and the installed theme reaches it through four
+  symlinks. Publishing is a few `rename(2)` calls as the user; nothing
+  escalates.
+- **The NOPASSWD sudoers rule is retired**, along with the root-owned script it
+  named and the path-ownership walks that existed to stop it becoming
+  `NOPASSWD: ALL`. `setup.sh` removes both on every run, and `uninstall.sh`
+  keeps removing them permanently so pre-staging installs are cleaned up.
+- All three installation modes moved together. They had to: the rule could not
+  retire while matugen-only's `post_hook` still called the root apply directly.
+  That mode gains the same gated sync wrapper the others use.
+
+### Added
+- **Self-healing staging.** A root-owned `factory/` copy inside the theme plus
+  `/usr/lib/tmpfiles.d/imi-sddm-theme.conf`, whose `C` entries restore staging
+  only when it is missing. `systemd-tmpfiles-setup` runs before display
+  managers, so a wiped staging heals into a wrong-coloured but **working**
+  login rather than dangling symlinks and no greeter.
+- `check.sh` verifies staging: ownership as a single stat with the setgid bit
+  checked explicitly (losing only that bit yields files the greeter silently
+  cannot read), and all four links resolved with `readlink -e` — the
+  Settings/Colors pair dangling is a FAIL and named as no-graphical-login,
+  `Backgrounds` dangling is a WARN because a missing background has always been
+  the fallback colour.
+
+### Security
+- The generated `Settings.qml` — which carries **every** flattened config key,
+  including anything the user considers private — moves from world-readable
+  under `/usr/share` to `0640` inside a `2750` directory, readable by the owner
+  and the greeter only.
+- Unchanged, and stated plainly: the greeter still executes QML derived from
+  one user's config, pre-authentication, as the `sddm` user. This change moves
+  who carries the bytes, not what the greeter runs. Neither arrangement is
+  appropriate on a machine with mutually-untrusting users.
+
 ## [0.2.4] — 2026-08-05
 
 ### Fixed
