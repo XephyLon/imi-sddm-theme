@@ -48,8 +48,14 @@ readonly USERNAME="${USER:-$(id -un)}"
 # without needing a real install.
 readonly PRIV_SCRIPT_DIR="${PRIV_SCRIPT_DIR:-/usr/local/lib/${THEME_NAME}}"
 readonly APPLY_SCRIPT="${PRIV_SCRIPT_DIR}/sddm-theme-apply.sh"
-readonly LEGACY_APPLY_SCRIPT="${HYPR_THEME_SCRIPTS_DEST}/sddm-theme-apply.sh"
 readonly SUDOERS_FILE="/etc/sudoers.d/sddm-theme-${USERNAME}"
+# Where the greeter's mutable files actually live now. The theme's four mutable
+# names are symlinks into here.
+readonly STAGING_DIR="${STAGING_DIR:-/var/lib/${THEME_NAME}}"
+readonly FACTORY_DIR="${SDDM_THEME_DEST}/factory"
+readonly TMPFILES_SNIPPET="${TMPFILES_SNIPPET:-/usr/lib/tmpfiles.d/${THEME_NAME}.conf}"
+# The apply script's home now that no sudoers rule names it by path.
+readonly USER_APPLY_SCRIPT="${HYPR_THEME_SCRIPTS_DEST}/sddm-theme-apply.sh"
 
 # Genuinely still the legacy name: setup.sh installs fonts from
 # fonts/ii-sddm-theme-fonts to /usr/share/fonts under that name.
@@ -151,16 +157,20 @@ check_sddm_theme() {
 check_theme_is_current() {
     log_step "Generated files reached the greeter"
 
-    if [[ ! -d "${SDDM_THEME_DEST}" || ! -d "${HYPR_THEME_SCRIPTS_DEST}" ]]; then
-        log_warn "Skipped: theme or scripts directory missing (see above)"
+    if [[ ! -d "${STAGING_DIR}" || ! -d "${HYPR_THEME_SCRIPTS_DEST}" ]]; then
+        log_warn "Skipped: staging or scripts directory missing (see above)"
         return
     fi
 
     local generated installed pair
     local checked=0 stale=0
-    for pair in "Colors.qml:Components/Colors.qml" "Settings.qml:Components/Settings.qml"; do
+    for pair in "Colors.qml" "Settings.qml"; do
         generated="${HYPR_THEME_SCRIPTS_DEST}/${pair%%:*}"
-        installed="${SDDM_THEME_DEST}/${pair##*:}"
+        # Compared against STAGING, not the theme: the theme's copy is now a
+        # symlink into staging, so this is the same bytes by a shorter path -
+        # and it still answers the real question when the link is missing or
+        # dangling, which check_staging reports separately.
+        installed="${STAGING_DIR}/${pair%%:*}"
         [[ -f "${generated}" ]] || continue
         checked=$((checked + 1))
         if [[ ! -f "${installed}" ]]; then
@@ -177,7 +187,7 @@ check_theme_is_current() {
     if [[ "${checked}" -eq 0 ]]; then
         log_warn "Nothing generated yet in ${HYPR_THEME_SCRIPTS_DEST} (only applies to matugen integrations)"
     elif [[ "${stale}" -eq 1 ]]; then
-        log_warn "Run the apply script manually to see why: sudo ${APPLY_SCRIPT}"
+        log_warn "Run the apply script manually to see why: bash ${USER_APPLY_SCRIPT}"
     fi
 }
 
@@ -282,49 +292,91 @@ check_hypr_scripts() {
 # install. Checking that it is merely *present* is not enough - it used to live
 # in the user's own config directory, and a NOPASSWD rule naming a path the user
 # can rewrite is equivalent to NOPASSWD: ALL.
+check_staging() {
+    log_step "Greeter staging directory"
+
+    if [[ ! -d "${STAGING_DIR}" ]]; then
+        log_fail "Staging directory missing: ${STAGING_DIR} - the theme's symlinks have nothing to resolve to (re-run setup.sh)"
+        return
+    fi
+    log_ok "Staging directory exists: ${STAGING_DIR}"
+
+    # Ownership is the whole contract in one stat: owner writes without
+    # escalation, group sddm reads, and the setgid bit is what makes files the
+    # user creates inherit that group. Checked explicitly because losing just
+    # the setgid bit produces files the greeter silently cannot read - a
+    # working-looking staging dir and a greeter with no background.
+    local owner group mode
+    owner="$(stat -c '%U' "${STAGING_DIR}")"
+    group="$(stat -c '%G' "${STAGING_DIR}")"
+    mode="$(stat -c '%a' "${STAGING_DIR}")"
+    [[ "${owner}" == "${USERNAME}" ]] && log_ok "Owned by ${USERNAME}" \
+        || log_fail "Owned by '${owner}', not ${USERNAME} - the hot path cannot write without escalation"
+    [[ "${group}" == "sddm" ]] && log_ok "Group is sddm" \
+        || log_fail "Group is '${group}', not sddm - the greeter cannot read staged files"
+    if [[ "${mode}" == "2750" ]]; then
+        log_ok "Mode is 2750 (setgid set)"
+    elif [[ "${mode}" == 2* ]]; then
+        log_warn "Mode is ${mode}, expected 2750"
+    else
+        log_fail "Mode is ${mode} - the setgid bit is missing, so new files will not be readable by the greeter"
+    fi
+
+    # The four links. readlink -e resolves the whole chain and requires the
+    # target to exist, which is the actual question: a link that resolves to
+    # nothing is what breaks login.
+    local name link
+    for name in "Components/Settings.qml" "Components/Colors.qml" "Themes/ii-sddm.conf"; do
+        link="${SDDM_THEME_DEST}/${name}"
+        if [[ ! -L "${link}" ]]; then
+            log_warn "${name} is a regular file, not a link into staging (pre-staging install - re-run setup.sh)"
+        elif readlink -e "${link}" >/dev/null 2>&1; then
+            log_ok "${name} resolves into staging"
+        else
+            log_fail "${name} is a DANGLING symlink -> $(readlink "${link}") - the greeter will fail to load (no graphical login)"
+        fi
+    done
+
+    link="${SDDM_THEME_DEST}/Backgrounds"
+    if [[ ! -L "${link}" ]]; then
+        log_warn "Backgrounds is a regular directory, not a link into staging (pre-staging install - re-run setup.sh)"
+    elif readlink -e "${link}" >/dev/null 2>&1; then
+        log_ok "Backgrounds resolves into staging"
+    else
+        # Deliberately a warning: a missing background is Image.Error and the
+        # greeter's fallback colour. Cosmetic, unlike the pair above.
+        log_warn "Backgrounds is a dangling symlink -> $(readlink "${link}") - the greeter will draw its fallback colour"
+    fi
+
+    if [[ -f "${TMPFILES_SNIPPET}" ]]; then
+        log_ok "Self-healing rule installed: ${TMPFILES_SNIPPET}"
+    else
+        log_warn "No ${TMPFILES_SNIPPET} - staging will not be recreated if it is ever wiped"
+    fi
+    [[ -d "${FACTORY_DIR}" ]] || log_warn "No factory defaults at ${FACTORY_DIR} - the self-healing rule has nothing to restore from"
+}
+
 check_apply_script() {
     log_step "Apply script"
 
-    if [[ -f "${APPLY_SCRIPT}" ]]; then
-        log_ok "sddm-theme-apply.sh present: ${APPLY_SCRIPT}"
+    if [[ -f "${USER_APPLY_SCRIPT}" ]]; then
+        log_ok "sddm-theme-apply.sh present: ${USER_APPLY_SCRIPT}"
+        [[ -x "${USER_APPLY_SCRIPT}" ]] && log_ok "sddm-theme-apply.sh is executable" \
+            || log_fail "sddm-theme-apply.sh is not executable"
     else
-        log_fail "sddm-theme-apply.sh missing: ${APPLY_SCRIPT}"
-        if [[ -f "${LEGACY_APPLY_SCRIPT}" ]]; then
-            log_fail "Found the pre-move copy at ${LEGACY_APPLY_SCRIPT}; re-run setup.sh to install it root-owned"
-        fi
-        return
+        log_fail "sddm-theme-apply.sh missing: ${USER_APPLY_SCRIPT}"
     fi
 
-    if [[ -x "${APPLY_SCRIPT}" ]]; then
-        log_ok "sddm-theme-apply.sh is executable"
+    # The inversion. This used to demand a root-owned copy at ${APPLY_SCRIPT}
+    # and walk its whole path asserting root ownership, because a NOPASSWD
+    # sudoers rule named it and sudo matches by path. Nothing escalates now, so
+    # that copy is a leftover to clean up rather than a requirement - and one
+    # worth naming, since it is a root-owned script no longer reachable from
+    # anything that would keep it current.
+    if [[ -e "${APPLY_SCRIPT}" || -d "${PRIV_SCRIPT_DIR}" ]]; then
+        log_warn "Leftover from a pre-staging install: ${PRIV_SCRIPT_DIR} (re-run setup.sh to remove it)"
     else
-        log_fail "sddm-theme-apply.sh is not executable"
-    fi
-
-    # Every component of the path matters, not just the file: a writable parent
-    # lets the user replace the file by renaming it.
-    local p="${APPLY_SCRIPT}" owner perms insecure=0
-    while :; do
-        if [[ -e "${p}" ]]; then
-            owner="$(stat -c '%U' "${p}")"
-            perms="$(stat -c '%a' "${p}")"
-            if [[ "${owner}" != "root" ]]; then
-                log_fail "${p} is owned by '${owner}', not root - the sudoers rule naming it grants standing root"
-                insecure=1
-            elif [[ "${perms: -1}" =~ [2367] || "${perms: -2:1}" =~ [2367] ]]; then
-                log_fail "${p} is group- or world-writable (${perms}) - the sudoers rule naming it grants standing root"
-                insecure=1
-            fi
-        fi
-        [[ "${p}" == "/" ]] && break
-        p="$(dirname "${p}")"
-    done
-    [[ "${insecure}" -eq 0 ]] && log_ok "${APPLY_SCRIPT} is root-owned along its whole path"
-
-    # Left behind, this is a user-writable file with the same name one directory
-    # away from a rule that used to point at it.
-    if [[ -f "${LEGACY_APPLY_SCRIPT}" ]]; then
-        log_fail "Pre-move copy still present: ${LEGACY_APPLY_SCRIPT} (re-run setup.sh, or delete it)"
+        log_ok "No root-owned apply script (nothing escalates any more)"
     fi
 }
 
@@ -381,10 +433,10 @@ check_matugen_conf() {
 
     if ! grep -qE "^[[:space:]]*post_hook[[:space:]]*=" <<<"${block}"; then
         log_warn "post_hook missing from [templates.iisddmtheme] (present only in matugen integrations)"
-    elif grep -q "${APPLY_SCRIPT}" <<<"${block}"; then
-        log_ok "post_hook calls ${APPLY_SCRIPT}"
+    elif grep -qE "sddm-theme-(sync|apply)\\.sh" <<<"${block}"; then
+        log_ok "post_hook calls the sync wrapper"
     else
-        log_fail "post_hook does not call ${APPLY_SCRIPT}:"
+        log_fail "post_hook does not call the sync wrapper:"
         grep -E "^[[:space:]]*post_hook[[:space:]]*=" <<<"${block}" | sed 's|^|         |'
         log_warn "sudo matches the sudoers rule by path, so a hook naming any other path prompts for a password and never completes."
     fi
@@ -413,25 +465,16 @@ check_matugen_stray_hook() {
 check_sudoers() {
     log_step "Sudoers"
 
+    # Also inverted. The rule was the artifact setup.sh and this script spent
+    # the most defensive code on - the path-ownership walks existed because a
+    # rule naming a user-writable path is equivalent to NOPASSWD: ALL. With the
+    # hot path no longer escalating, the rule's continued existence is a
+    # standing grant with nothing behind it.
     if sudo test -f "${SUDOERS_FILE}"; then
-        log_ok "Sudoers rule exists: ${SUDOERS_FILE}"
-    else
-        log_warn "Sudoers rule missing: ${SUDOERS_FILE} (only required for matugen integrations)"
-        return
-    fi
-
-    if sudo visudo -c -f "${SUDOERS_FILE}" >/dev/null 2>&1; then
-        log_ok "Sudoers rule is valid"
-    else
-        log_fail "Sudoers rule failed validation"
-    fi
-
-    # A rule naming the old in-home path is the escalation the move fixed.
-    if sudo grep -q "${APPLY_SCRIPT}" "${SUDOERS_FILE}" 2>/dev/null; then
-        log_ok "Sudoers rule names ${APPLY_SCRIPT}"
-    else
-        log_fail "Sudoers rule does not name ${APPLY_SCRIPT} - re-run setup.sh"
+        log_warn "Leftover NOPASSWD rule from a pre-staging install: ${SUDOERS_FILE} (re-run setup.sh to remove it)"
         sudo grep -v '^[[:space:]]*#' "${SUDOERS_FILE}" 2>/dev/null | sed 's|^|         |'
+    else
+        log_ok "No passwordless sudo rule (the greeter refresh runs entirely as ${USERNAME})"
     fi
 }
 
@@ -457,6 +500,7 @@ main() {
     check_sddm_theme
     check_sddm_conf
     check_hypr_scripts
+    check_staging
     check_apply_script
     check_theme_is_current
     check_fonts
