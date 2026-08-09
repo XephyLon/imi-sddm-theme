@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+# Publishes into the greeter's staging directory, as the user. This script used
+# to copy onto /usr/share as root through a NOPASSWD sudoers rule; the theme's
+# mutable names are symlinks into staging now, so nothing here escalates.
+# See iiMatugen/sddm-theme-apply.sh for the full reasoning - this mode differs
+# only in what generates its inputs.
 
 ## TODO: Video wallpaper support
 
@@ -27,7 +32,7 @@ validate_path() {
 
 # --- Local user name ---
 REAL_USER="${SUDO_USER:-$USER}"
-USER_HOME="$(eval echo "~$REAL_USER")"
+USER_HOME="${IMI_SDDM_USER_HOME:-$(eval echo "~$REAL_USER")}"
 
 # Validate USER_HOME
 if [ -z "$USER_HOME" ] || [ ! -d "$USER_HOME" ]; then
@@ -36,18 +41,24 @@ if [ -z "$USER_HOME" ] || [ ! -d "$USER_HOME" ]; then
 fi
 
 # --- Directories ---
-# This script is installed ROOT-OWNED, outside the user's home, because a
-# sudoers rule names it NOPASSWD and sudo matches by PATH, not by owner: a rule
-# pointing at a user-writable file is functionally NOPASSWD: ALL. So the script's
-# own location is deliberately NOT where its data lives - every input below is
-# read from $SRC (the user's config dir) rather than from alongside the script.
-# Do not reintroduce a SCRIPT_DIR-relative read here.
+# This script lives in the user's config dir alongside its data and runs as the
+# user. It used to be installed root-owned outside $HOME because a NOPASSWD
+# sudoers rule named it and sudo matches by path - a rule pointing anywhere the
+# user could write is functionally NOPASSWD: ALL. Nothing escalates now, so that
+# arrangement, and the rule, are gone. Inputs are still read from $SRC rather
+# than from alongside the script; do not reintroduce a SCRIPT_DIR-relative read.
 # Must match THEME_NAME in setup.sh - see the note in iiMatugen's copy. Stale
 # here means the matugen post_hook fails on every wallpaper change, because SRC
 # no longer exists once the install migrates the config directory.
 THEME_NAME="${THEME_NAME:-imi-sddm-theme}"
 SRC="$USER_HOME/.config/$THEME_NAME"
-DEST="/usr/share/sddm/themes/$THEME_NAME"
+# The greeter reads these through symlinks from the installed theme.
+STAGING="${IMI_SDDM_STAGING:-/var/lib/$THEME_NAME}"
+if [ ! -d "$STAGING" ]; then
+    echo "Error: staging directory not found: $STAGING" >&2
+    echo "Re-run the theme's setup.sh to recreate it." >&2
+    exit 2
+fi
 
 # --- Colors.qml source ---
 COLORS_QML_SOURCE="$SRC/Colors.qml"
@@ -58,11 +69,6 @@ if [ ! -d "$SRC" ]; then
     exit 1
 fi
 
-# Validate destination parent directory
-if [ ! -d "$(dirname "$(dirname "$DEST")")" ]; then
-    echo "Error: invalid destination directory: $DEST" >&2
-    exit 2
-fi
 
 # --- Extract wallpaper path (line 5) ---
 if [ ! -f "$COLORS_QML_SOURCE" ]; then
@@ -165,22 +171,37 @@ done
 # --- Copy to destination ---
 echo "Copying necessary files to SDDM..."
 
-sudo mkdir -p -m 755 "$DEST/Components"
-sudo mkdir -p -m 755 "$DEST/Backgrounds"
-sudo mkdir -p -m 755 "$DEST/Themes"
+# --- Publish into staging, atomically ---
+# Temp file beside the destination, then rename: same directory means same
+# filesystem, which is what makes rename(2) atomic. A greeter starting
+# mid-sync sees the whole old file or the whole new one, never a partial copy.
+publish() {
+    local source="$1" name="$2" dir="${3:-$STAGING}"
+    local tmp="$dir/.$name.tmp.$$"
+    cp --no-dereference --preserve=timestamps "$source" "$tmp"
+    chmod 640 "$tmp"
+    mv -f "$tmp" "$dir/$name"
+}
 
-sudo cp --no-dereference --preserve=mode,timestamps "$SRC/Colors.qml" "$DEST/Components/Colors.qml"
-sudo cp --no-dereference --preserve=mode,timestamps "$SRC/Settings.qml" "$DEST/Components/Settings.qml"
-sudo cp --no-dereference --preserve=mode,timestamps "$WALLPAPER_PATH" "$DEST/Backgrounds/$BACKGROUND_FILENAME"
-sudo cp --no-dereference --preserve=mode,timestamps "$CONF_FILE" "$DEST/Themes/ii-sddm.conf"
+mkdir -p "$STAGING/Backgrounds"
 
+# Background before the conf that names it.
+publish "$WALLPAPER_PATH" "$BACKGROUND_FILENAME" "$STAGING/Backgrounds"
 if [ "$IS_VIDEO" = true ]; then
-    sudo cp --no-dereference --preserve=mode,timestamps "$PLACEHOLDER_TEMP" "$DEST/Backgrounds/$PLACEHOLDER_FILENAME"
-    rm -f "$PLACEHOLDER_TEMP"
+    publish "$PLACEHOLDER_TEMP" "placeholder.png" "$STAGING/Backgrounds"
 fi
+publish "$SRC/Colors.qml" "Colors.qml"
+publish "$SRC/Settings.qml" "Settings.qml"
+publish "$CONF_FILE" "ii-sddm.conf"
 
-sudo chmod 644 "$DEST/Components/Colors.qml" "$DEST/Components/Settings.qml" "$DEST/Backgrounds/$BACKGROUND_FILENAME" "$DEST/Themes/ii-sddm.conf"
-[ "$IS_VIDEO" = true ] && sudo chmod 644 "$DEST/Backgrounds/$PLACEHOLDER_FILENAME"
+# Prune backgrounds from earlier wallpapers: a .png replaced by a .jpg would
+# otherwise leave both, and staging would grow a copy of every wallpaper set.
+for old in "$STAGING/Backgrounds"/background.*; do
+    [ -e "$old" ] || continue
+    [ "$(basename "$old")" = "$BACKGROUND_FILENAME" ] && continue
+    rm -f "$old"
+done
+[ "$IS_VIDEO" = false ] && rm -f "$STAGING/Backgrounds/placeholder.png"
 
 echo "ii-SDDM applied successfully (background: $BACKGROUND_FILENAME)"
-[ "$IS_VIDEO" = true ] && echo "Thumbnail generated: $PLACEHOLDER_FILENAME"
+exit 0

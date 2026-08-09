@@ -2,17 +2,18 @@
 
 set -euo pipefail
 
-# This script is installed ROOT-OWNED, outside the user's home, because a
-# sudoers rule names it NOPASSWD and sudo matches by PATH, not by owner: a rule
-# pointing at a user-writable file is functionally NOPASSWD: ALL. So the script's
-# own location is deliberately NOT where its data lives - every input below is
-# read from $SRC (the user's config dir) rather than from alongside the script.
-# Do not reintroduce a SCRIPT_DIR-relative read here.
+# This script lives in the user's config dir alongside its data and runs as the
+# user. It used to be installed root-owned outside $HOME because a NOPASSWD
+# sudoers rule named it and sudo matches by path - a rule pointing anywhere the
+# user could write is functionally NOPASSWD: ALL. Nothing escalates now, so that
+# arrangement, and the rule, are gone. Inputs are still read from $SRC rather
+# than from alongside the script; do not reintroduce a SCRIPT_DIR-relative read.
 
 # === The invoking user, not root ===
-# Run through sudo, so $USER is root and $HOME is /root; SUDO_USER is the human.
+# Runs as the human now. SUDO_USER is still honoured so an install-time run
+# under sudo resolves the right home rather than root's.
 REAL_USER="${SUDO_USER:-$USER}"
-USER_HOME="$(eval echo "~$REAL_USER")"
+USER_HOME="${IMI_SDDM_USER_HOME:-$(eval echo "~$REAL_USER")}"
 if [ -z "$USER_HOME" ] || [ ! -d "$USER_HOME" ]; then
     echo "❌ Error: invalid user home directory for '$REAL_USER'" >&2
     exit 1
@@ -24,7 +25,13 @@ fi
 # then deleted, so the background never reached the installed theme.
 THEME_NAME="${THEME_NAME:-imi-sddm-theme}"
 SRC="$USER_HOME/.config/$THEME_NAME"
-DEST="/usr/share/sddm/themes/$THEME_NAME"
+# The greeter reads these through symlinks from the installed theme.
+STAGING="${IMI_SDDM_STAGING:-/var/lib/$THEME_NAME}"
+if [ ! -d "$STAGING" ]; then
+    echo "Error: staging directory not found: $STAGING" >&2
+    echo "Re-run the theme's setup.sh to recreate it." >&2
+    exit 2
+fi
 
 if [ ! -d "$SRC" ]; then
     echo "❌ Error: source directory not found: $SRC" >&2
@@ -119,24 +126,39 @@ fi
 echo "📦 Installing theme files to SDDM..."
 
 # Create destination directories
-sudo mkdir -p "$DEST/Components" "$DEST/Backgrounds" "$DEST/Themes"
+# --- Publish into staging, atomically ---
+# Temp file beside the destination, then rename: same directory means same
+# filesystem, which is what makes rename(2) atomic. A greeter starting
+# mid-sync sees the whole old file or the whole new one, never a partial copy.
+publish() {
+    local source="$1" name="$2" dir="${3:-$STAGING}"
+    local tmp="$dir/.$name.tmp.$$"
+    cp --no-dereference --preserve=timestamps "$source" "$tmp"
+    chmod 640 "$tmp"
+    mv -f "$tmp" "$dir/$name"
+}
 
-# Copy components and config
-sudo cp "$SRC/Colors.qml" "$DEST/Components/"
-sudo cp "$SRC/Settings.qml" "$DEST/Components/"
-sudo cp "$BACKGROUND_SOURCE" "$DEST/Backgrounds/$BACKGROUND_FILENAME"
-sudo cp "$CONF_FILE" "$DEST/Themes/ii-sddm.conf"
+mkdir -p "$STAGING/Backgrounds"
 
-# Copy placeholder if video wallpaper
-if $IS_VIDEO; then
-    sudo cp "$PLACEHOLDER" "$DEST/Backgrounds/placeholder.png"
+# Background before the conf that names it.
+publish "$BACKGROUND_SOURCE" "$BACKGROUND_FILENAME" "$STAGING/Backgrounds"
+if [ "$IS_VIDEO" = true ]; then
+    publish "$PLACEHOLDER" "placeholder.png" "$STAGING/Backgrounds"
 fi
+publish "$SRC/Colors.qml" "Colors.qml"
+publish "$SRC/Settings.qml" "Settings.qml"
+publish "$CONF_FILE" "ii-sddm.conf"
 
-# Permissions
-sudo chmod 644 "$DEST/Components/"*.qml "$DEST/Backgrounds/"* "$DEST/Themes/ii-sddm.conf"
+# Prune backgrounds from earlier wallpapers: a .png replaced by a .jpg would
+# otherwise leave both, and staging would grow a copy of every wallpaper set.
+for old in "$STAGING/Backgrounds"/background.*; do
+    [ -e "$old" ] || continue
+    [ "$(basename "$old")" = "$BACKGROUND_FILENAME" ] && continue
+    rm -f "$old"
+done
+[ "$IS_VIDEO" = false ] && rm -f "$STAGING/Backgrounds/placeholder.png"
 
 echo "✅ SDDM theme applied successfully!"
-echo "📁 Destination: $DEST"
 echo "🖼️ Background: $BACKGROUND_FILENAME"
-$IS_VIDEO && echo "🖼️ Video thumbnail: placeholder.png"
 echo "🎉 Done!"
+exit 0
