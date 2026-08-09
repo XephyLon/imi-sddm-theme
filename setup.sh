@@ -58,11 +58,27 @@ readonly USERNAME="${USER}"
 # matches by path, so a rule pointing anywhere the user can write is equivalent
 # to NOPASSWD: ALL. The script's inputs still live in HYPR_THEME_SCRIPTS_DEST.
 readonly PRIV_SCRIPT_DIR="/usr/local/lib/${THEME_NAME}"
+# The root-owned path a pre-staging install used. Nothing installs here any
+# more; retire_sudoers removes it. Kept named so the removal reads clearly.
 readonly APPLY_SCRIPT="${PRIV_SCRIPT_DIR}/sddm-theme-apply.sh"
-# Where earlier versions put it - user-writable, and still named by any sudoers
-# rule those versions installed. Removed on install and on uninstall.
-readonly LEGACY_APPLY_SCRIPT="${HYPR_THEME_SCRIPTS_DEST}/sddm-theme-apply.sh"
 readonly SUDOERS_FILE="/etc/sudoers.d/sddm-theme-${USERNAME}"
+
+# The greeter's mutable state. Owner ${USERNAME} so the hot path writes without
+# escalation; group sddm so the greeter can read; setgid so files created by the
+# user inherit the sddm group - the user is not a member of that group and
+# cannot chgrp into it, which is what makes the setgid bit load-bearing rather
+# than decorative.
+readonly STAGING_DIR="${STAGING_DIR:-/var/lib/${THEME_NAME}}"
+# Root-owned defaults inside the theme, and the tmpfiles.d rule that copies them
+# back if staging is ever wiped (an aggressive cleaner, a restored root
+# partition without /var). systemd-tmpfiles-setup runs before display managers,
+# so a wiped staging heals into a wrong-coloured but WORKING login instead of a
+# dangling symlink and no greeter at all.
+readonly FACTORY_DIR="${SDDM_THEME_DEST}/factory"
+readonly TMPFILES_SNIPPET="/usr/lib/tmpfiles.d/${THEME_NAME}.conf"
+# The apply script now lives beside its data in the user's config dir. It stopped
+# needing a root-owned home when it stopped being named by a sudoers rule.
+readonly USER_APPLY_SCRIPT="${HYPR_THEME_SCRIPTS_DEST}/sddm-theme-apply.sh"
 
 readonly MATUGEN_QML_INPUT_TEMPLATE="${HYPR_THEME_SCRIPTS_DEST}/SddmColors.qml"
 readonly MATUGEN_GENERATE_SETTINGS_SCRIPT="${HYPR_THEME_SCRIPTS_DEST}/generate_settings.py"
@@ -440,12 +456,14 @@ copy_specific_files_to_hypr() {
     # user-writable file with the same name one directory away from a rule that
     # used to point at it. Its DATA still lives in the config dir; only the
     # executable moves (see the header of sddm-theme-apply.sh).
-    local staged_apply="${HYPR_THEME_SCRIPTS_DEST}/sddm-theme-apply.sh"
-    if [[ -f "${staged_apply}" ]]; then
-        sudo install -d -o root -g root -m 755 "${PRIV_SCRIPT_DIR}"
-        sudo install -o root -g root -m 755 "${staged_apply}" "${APPLY_SCRIPT}"
-        rm -f "${staged_apply}"
-        log_ok "Installed the apply script root-owned at ${APPLY_SCRIPT}."
+    # The apply script STAYS here now, user-owned, beside the data it reads. It
+    # was installed root-owned under /usr/local/lib only because a NOPASSWD
+    # sudoers rule named it by path, and sudo matches by path - so a rule
+    # pointing anywhere the user could write was equivalent to NOPASSWD: ALL.
+    # With the rule retired the whole arrangement is unnecessary.
+    if [[ -f "${USER_APPLY_SCRIPT}" ]]; then
+        chmod +x "${USER_APPLY_SCRIPT}"
+        log_ok "Apply script ready at ${USER_APPLY_SCRIPT} (runs as ${USERNAME}, no escalation)."
     else
         log_error "No sddm-theme-apply.sh in ${source_dir}; the theme cannot be applied."
         return 1
@@ -633,8 +651,8 @@ configure_matugen() {
             log_error "Python script ${MATUGEN_GENERATE_SETTINGS_SCRIPT} not found for ii-matugen integration. Skipping Matugen post-hook configuration."
             return 1
         fi
-        if [[ ! -f "${APPLY_SCRIPT}" ]]; then
-            log_error "Apply script ${APPLY_SCRIPT} not found for ii-matugen integration. Skipping Matugen post-hook configuration."
+        if [[ ! -f "${USER_APPLY_SCRIPT}" ]]; then
+            log_error "Apply script ${USER_APPLY_SCRIPT} not found for ii-matugen integration. Skipping Matugen post-hook configuration."
             return 1
         fi
         # The sync wrapper generates, fingerprints what the greeter consumes,
@@ -646,14 +664,14 @@ configure_matugen() {
         if [[ -f "${MATUGEN_SYNC_SCRIPT}" ]]; then
             post_hook_command="bash ~/.config/${THEME_NAME}/sddm-theme-sync.sh &"
         else
-            post_hook_command="python3 ~/.config/${THEME_NAME}/generate_settings.py && sudo ${APPLY_SCRIPT} &"
+            post_hook_command="python3 ~/.config/${THEME_NAME}/generate_settings.py && bash ~/.config/${THEME_NAME}/sddm-theme-apply.sh &"
         fi
     elif [[ "${INSTALLATION_TYPE}" == "matugen-only" ]]; then
-        if [[ ! -f "${APPLY_SCRIPT}" ]]; then
-            log_error "Apply script ${APPLY_SCRIPT} not found for Matugen-only integration. Skipping Matugen post-hook configuration."
+        if [[ ! -f "${USER_APPLY_SCRIPT}" ]]; then
+            log_error "Apply script ${USER_APPLY_SCRIPT} not found for Matugen-only integration. Skipping Matugen post-hook configuration."
             return 1
         fi
-        post_hook_command="sudo ${APPLY_SCRIPT} &"
+        post_hook_command="bash ~/.config/${THEME_NAME}/sddm-theme-sync.sh &"
     fi
 
     # Remove existing [templates.iisddmtheme] block
@@ -701,58 +719,194 @@ EOF
 
 # === SUDOERS CONFIGURATION ===
 
-setup_sudoers() {
-    log_step "Configuring sudoers for passwordless execution"
-    if [[ ! -f "${APPLY_SCRIPT}" ]]; then
-        log_warn "Apply script not found at expected path (${APPLY_SCRIPT}). Sudoers configuration cannot proceed."
+# === GREETER STAGING ===
+
+# Capture the CURRENTLY INSTALLED theme's mutable files before install_theme
+# wipes and recopies the directory. Migrating an existing install has to be
+# pixel-identical: seeding staging from the shipped defaults instead would make
+# the greeter briefly revert to factory colours, and permanently so if the
+# install-time apply then failed.
+LIVE_CAPTURE=""
+capture_live_theme_state() {
+    [[ -d "${SDDM_THEME_DEST}" ]] || return 0
+    LIVE_CAPTURE="$(mktemp -d)"
+    local f
+    for f in Components/Settings.qml Components/Colors.qml Themes/ii-sddm.conf; do
+        # -L: on a re-run these are already symlinks into staging, and it is the
+        # CONTENT that has to survive, not the link.
+        [[ -e "${SDDM_THEME_DEST}/${f}" ]] && cp -L "${SDDM_THEME_DEST}/${f}" "${LIVE_CAPTURE}/$(basename "${f}")" 2>/dev/null || true
+    done
+    if [[ -d "${SDDM_THEME_DEST}/Backgrounds" ]]; then
+        mkdir -p "${LIVE_CAPTURE}/Backgrounds"
+        cp -L "${SDDM_THEME_DEST}/Backgrounds/"* "${LIVE_CAPTURE}/Backgrounds/" 2>/dev/null || true
+    fi
+}
+
+# Seed one staged file: the live capture if there is one, else the theme's own
+# shipped default. Never overwrites content already in staging - a re-run of
+# setup.sh must not throw away the user's current greeter.
+_seed_staged() {
+    local name="$1" default="$2" dest="${STAGING_DIR}/$1"
+    [[ -e "${dest}" ]] && return 0
+    local source="${default}"
+    [[ -n "${LIVE_CAPTURE}" && -e "${LIVE_CAPTURE}/${name}" ]] && source="${LIVE_CAPTURE}/${name}"
+    [[ -e "${source}" ]] || return 0
+    sudo install -o "${USERNAME}" -g sddm -m 640 "${source}" "${dest}"
+}
+
+# Replace a regular file with a symlink into staging, atomically.
+#
+# rename(2) replaces a file with a symlink in one step, so there is no instant
+# where Components/Settings.qml does not resolve - and that pair dangling is a
+# greeter that fails to load, which is no graphical login. Idempotent: a name
+# that is already the right symlink is left alone.
+_link_into_staging() {
+    local target="$1" link="$2" label="$3"
+    if [[ -L "${link}" ]] && [[ "$(readlink "${link}")" == "${target}" ]]; then
+        log_info "${label} already points at staging."
         return 0
     fi
+    local tmp="${link}.staging-tmp.$$"
+    sudo ln -sfn "${target}" "${tmp}"
+    sudo mv -Tf "${tmp}" "${link}"
+    log_ok "${label} now resolves through staging."
+}
 
-    # The check visudo cannot do. `visudo -c` validates SYNTAX only - it has no
-    # idea whether the path it just accepted is a file the invoking user can
-    # rewrite, which is the difference between "run this one script as root" and
-    # NOPASSWD: ALL. Refuse rather than install a rule that grants standing root.
-    #
-    # Every component of the path matters, not just the file: a writable parent
-    # lets the user replace the file by renaming it. Root-owned and not
-    # group/other-writable is the property being asserted.
-    local p="${APPLY_SCRIPT}"
-    while :; do
-        if [[ -e "${p}" ]]; then
-            local owner perms
-            owner="$(stat -c '%U' "${p}")"
-            perms="$(stat -c '%a' "${p}")"
-            if [[ "${owner}" != "root" ]]; then
-                log_error "Refusing to grant NOPASSWD on ${APPLY_SCRIPT}: ${p} is owned by '${owner}', not root."
-                log_error "A sudoers rule naming a user-writable path is equivalent to NOPASSWD: ALL."
-                return 1
-            fi
-            if [[ "${perms: -1}" =~ [2367] || "${perms: -2:1}" =~ [2367] ]]; then
-                log_error "Refusing to grant NOPASSWD on ${APPLY_SCRIPT}: ${p} is group- or world-writable (${perms})."
-                return 1
-            fi
-        fi
-        [[ "${p}" == "/" ]] && break
-        p="$(dirname "${p}")"
-    done
+setup_staging() {
+    log_step "Preparing the greeter staging directory (${STAGING_DIR})"
 
-    local sudoers_rule="${USERNAME} ALL=(ALL) NOPASSWD: ${APPLY_SCRIPT}"
-    local temp_file
-    temp_file=$(mktemp)
-
-    printf '%s\n' "${sudoers_rule}" >"${temp_file}"
-
-    if ! visudo -c -f "${temp_file}" >/dev/null 2>&1; then
-        log_error "Invalid sudoers rule generated. Aborting sudoers configuration."
-        rm -f "${temp_file}"
+    if ! getent group sddm >/dev/null 2>&1; then
+        log_error "No 'sddm' group on this system; the greeter could not read staged files."
         return 1
     fi
 
-    sudo cp "${temp_file}" "${SUDOERS_FILE}"
-    sudo chmod 0440 "${SUDOERS_FILE}"
-    rm -f "${temp_file}"
+    # --- Replacement first: staging exists and is fully populated before any
+    #     theme file becomes a symlink.
+    sudo install -d -o "${USERNAME}" -g sddm -m 2750 "${STAGING_DIR}"
+    sudo install -d -o "${USERNAME}" -g sddm -m 2750 "${STAGING_DIR}/Backgrounds"
 
-    log_ok "Sudoers configured: ${USERNAME} can run ${APPLY_SCRIPT} without password."
+    _seed_staged "Settings.qml" "${SDDM_THEME_DEST}/Components/Settings.qml"
+    _seed_staged "Colors.qml"   "${SDDM_THEME_DEST}/Components/Colors.qml"
+    _seed_staged "ii-sddm.conf" "${SDDM_THEME_DEST}/Themes/ii-sddm.conf"
+
+    # Backgrounds: seed whatever the live theme had, else the shipped default.
+    if [[ -z "$(ls -A "${STAGING_DIR}/Backgrounds" 2>/dev/null)" ]]; then
+        local seeded=false b
+        if [[ -n "${LIVE_CAPTURE}" && -d "${LIVE_CAPTURE}/Backgrounds" ]]; then
+            for b in "${LIVE_CAPTURE}/Backgrounds/"*; do
+                [[ -e "${b}" ]] || continue
+                sudo install -o "${USERNAME}" -g sddm -m 640 "${b}" "${STAGING_DIR}/Backgrounds/$(basename "${b}")"
+                seeded=true
+            done
+        fi
+        if [[ "${seeded}" == false ]]; then
+            for b in "${SDDM_THEME_DEST}/Backgrounds/"*; do
+                [[ -f "${b}" ]] || continue
+                sudo install -o "${USERNAME}" -g sddm -m 640 "${b}" "${STAGING_DIR}/Backgrounds/$(basename "${b}")"
+            done
+        fi
+    fi
+
+    # --- The factory copy and the self-healing rule, before the links exist so
+    #     a wipe is already recoverable by the time anything depends on staging.
+    sudo install -d -o root -g root -m 755 "${FACTORY_DIR}"
+    local f
+    for f in Settings.qml Colors.qml ii-sddm.conf; do
+        [[ -e "${STAGING_DIR}/${f}" ]] && sudo install -o root -g root -m 644 "${STAGING_DIR}/${f}" "${FACTORY_DIR}/${f}"
+    done
+    _install_tmpfiles_snippet
+
+    # --- Repoint second. The critical pair first: they are the two whose
+    #     absence breaks login, and they are the two that swap atomically.
+    _link_into_staging "${STAGING_DIR}/Settings.qml" "${SDDM_THEME_DEST}/Components/Settings.qml" "Components/Settings.qml"
+    _link_into_staging "${STAGING_DIR}/Colors.qml"   "${SDDM_THEME_DEST}/Components/Colors.qml"   "Components/Colors.qml"
+    _link_into_staging "${STAGING_DIR}/ii-sddm.conf" "${SDDM_THEME_DEST}/Themes/ii-sddm.conf"     "Themes/ii-sddm.conf"
+
+    # The directory swap cannot be atomic - rename(2) refuses to clobber a
+    # non-empty directory - so it is deliberately the one whose failure window
+    # is cosmetic: a missing Backgrounds gives Image.Error and the greeter draws
+    # its fallback colour, which is what a missing background has always done.
+    # This asymmetry is exactly why the critical pair are file symlinks and
+    # never live behind a directory swap.
+    if [[ -L "${SDDM_THEME_DEST}/Backgrounds" ]] && [[ "$(readlink "${SDDM_THEME_DEST}/Backgrounds")" == "${STAGING_DIR}/Backgrounds" ]]; then
+        log_info "Backgrounds already points at staging."
+    else
+        sudo rm -rf "${SDDM_THEME_DEST}/Backgrounds.old"
+        [[ -d "${SDDM_THEME_DEST}/Backgrounds" ]] && sudo mv -T "${SDDM_THEME_DEST}/Backgrounds" "${SDDM_THEME_DEST}/Backgrounds.old"
+        sudo ln -sfn "${STAGING_DIR}/Backgrounds" "${SDDM_THEME_DEST}/Backgrounds"
+        # --- Delete last.
+        sudo rm -rf "${SDDM_THEME_DEST}/Backgrounds.old"
+        log_ok "Backgrounds now resolves through staging."
+    fi
+
+    [[ -n "${LIVE_CAPTURE}" ]] && rm -rf "${LIVE_CAPTURE}"
+    log_ok "Staging ready: ${STAGING_DIR} (${USERNAME}:sddm 2750)."
+}
+
+_install_tmpfiles_snippet() {
+    local tmp
+    tmp="$(mktemp)"
+    {
+        printf '# Recreates the greeter staging directory if it is ever lost.
+'
+        printf '# C copies only when the destination is missing, so a live install is
+'
+        printf '# never overwritten - a wiped one heals to factory defaults instead of
+'
+        printf '# leaving the theme pointing at dangling symlinks.
+'
+        printf 'd %s 2750 %s sddm -
+' "${STAGING_DIR}" "${USERNAME}"
+        printf 'd %s/Backgrounds 2750 %s sddm -
+' "${STAGING_DIR}" "${USERNAME}"
+        printf 'C %s/Settings.qml 0640 %s sddm - %s/Settings.qml
+' "${STAGING_DIR}" "${USERNAME}" "${FACTORY_DIR}"
+        printf 'C %s/Colors.qml 0640 %s sddm - %s/Colors.qml
+' "${STAGING_DIR}" "${USERNAME}" "${FACTORY_DIR}"
+        printf 'C %s/ii-sddm.conf 0640 %s sddm - %s/ii-sddm.conf
+' "${STAGING_DIR}" "${USERNAME}" "${FACTORY_DIR}"
+    } >"${tmp}"
+    # Report what actually happened. An unconditional success line after a
+    # privileged write is how a permanently failing apply survived the becaa77
+    # rename unnoticed; self-healing that silently did not install would be the
+    # same mistake, and its absence only shows up on the day staging is wiped.
+    if ! sudo install -o root -g root -m 644 "${tmp}" "${TMPFILES_SNIPPET}"; then
+        rm -f "${tmp}"
+        log_warn "Could not install ${TMPFILES_SNIPPET}; staging will not self-heal if it is wiped."
+        return 0
+    fi
+    rm -f "${tmp}"
+    if sudo systemd-tmpfiles --create "${TMPFILES_SNIPPET}" >/dev/null 2>&1; then
+        log_ok "Installed ${TMPFILES_SNIPPET} (recreates staging if it is ever wiped)."
+    else
+        log_warn "Installed ${TMPFILES_SNIPPET}, but systemd-tmpfiles --create reported a problem."
+    fi
+}
+
+retire_sudoers() {
+    log_step "Retiring the passwordless sudo rule"
+
+    # The rule existed so the hot path could copy onto /usr/share as root. The
+    # hot path no longer escalates at all, so the standing grant - and the
+    # path-ownership walk that had to defend it, because a rule naming a
+    # user-writable path is equivalent to NOPASSWD: ALL - both go.
+    #
+    # Removed unconditionally rather than only on migration: leaving a NOPASSWD
+    # rule behind for a script that is no longer installed is exactly the sort
+    # of leftover grant nobody thinks to audit.
+    if [[ -f "${SUDOERS_FILE}" ]]; then
+        sudo rm -f "${SUDOERS_FILE}"
+        log_ok "Removed ${SUDOERS_FILE}."
+    else
+        log_info "No sudoers rule to remove."
+    fi
+
+    # The root-owned apply script it named goes with it. Its replacement lives
+    # in the user's config dir (see copy_specific_files_to_hypr).
+    if [[ -d "${PRIV_SCRIPT_DIR}" ]]; then
+        sudo rm -rf "${PRIV_SCRIPT_DIR}"
+        log_ok "Removed the root-owned apply script at ${PRIV_SCRIPT_DIR}."
+    fi
 }
 
 # === MAIN ===
@@ -769,7 +923,15 @@ main() {
     detect_configs_and_select_installation_type
 
     install_deps
+    # Before install_theme wipes the directory - migrating an existing install
+    # must seed staging from the live greeter, not from factory defaults.
+    capture_live_theme_state
     install_theme
+    # Every mode, not just the matugen ones: the theme's four mutable names are
+    # symlinks into staging regardless of what refreshes them, so a no-matugen
+    # install that skipped this would ship a theme whose apply script writes
+    # somewhere the greeter never reads.
+    setup_staging
 
     configure_sddm
     enable_sddm
@@ -778,10 +940,10 @@ main() {
 
     if [[ "${INSTALLATION_TYPE}" == "ii-matugen" || "${INSTALLATION_TYPE}" == "matugen-only" ]]; then
         configure_matugen
-        setup_sudoers
+        retire_sudoers
 
         log_step "Applying SDDM theme"
-        if [[ -f "${APPLY_SCRIPT}" ]]; then
+        if [[ -f "${USER_APPLY_SCRIPT}" ]]; then
             if [[ "${INSTALLATION_TYPE}" == "ii-matugen" ]]; then
                 if ! python3 "${MATUGEN_GENERATE_SETTINGS_SCRIPT}" > /dev/null 2>&1; then
                     log_warn "generate_settings.py failed. Theme application might be incomplete."
@@ -796,21 +958,21 @@ main() {
             # away.
             local apply_rc=0 apply_log
             apply_log="$(mktemp)"
-            sudo bash "${APPLY_SCRIPT}" >"${apply_log}" 2>&1 || apply_rc=$?
+            bash "${USER_APPLY_SCRIPT}" >"${apply_log}" 2>&1 || apply_rc=$?
             if (( apply_rc == 0 )); then
                 log_ok "Theme applied."
             else
-                log_warn "Failed to apply theme automatically (exit ${apply_rc}). Run manually: sudo ${APPLY_SCRIPT}"
+                log_warn "Failed to apply theme automatically (exit ${apply_rc}). Run manually: bash ${USER_APPLY_SCRIPT}"
                 sed 's/^/    /' "${apply_log}" >&2
             fi
             rm -f "${apply_log}"
         else
-            log_warn "Apply script not found at ${APPLY_SCRIPT}. Theme will be applied on next Matugen run."
+            log_warn "Apply script not found at ${USER_APPLY_SCRIPT}. Theme will be applied on next Matugen run."
         fi
 
     elif [[ "${INSTALLATION_TYPE}" == "no-matugen" ]]; then
         log_step "Applying SDDM theme"
-        if [[ -f "${APPLY_SCRIPT}" ]]; then
+        if [[ -f "${USER_APPLY_SCRIPT}" ]]; then
             # `|| true` made this condition unconditionally true, so the else
             # branch was dead code and the installer printed "Theme applied."
             # no matter what the script did - which is how a permanently failing
@@ -819,16 +981,16 @@ main() {
             # away.
             local apply_rc=0 apply_log
             apply_log="$(mktemp)"
-            sudo bash "${APPLY_SCRIPT}" >"${apply_log}" 2>&1 || apply_rc=$?
+            bash "${USER_APPLY_SCRIPT}" >"${apply_log}" 2>&1 || apply_rc=$?
             if (( apply_rc == 0 )); then
                 log_ok "Theme applied."
             else
-                log_warn "Failed to apply theme automatically (exit ${apply_rc}). Run manually: sudo ${APPLY_SCRIPT}"
+                log_warn "Failed to apply theme automatically (exit ${apply_rc}). Run manually: bash ${USER_APPLY_SCRIPT}"
                 sed 's/^/    /' "${apply_log}" >&2
             fi
             rm -f "${apply_log}"
         else
-            log_warn "Apply script not found at ${APPLY_SCRIPT}. Theme application skipped."
+            log_warn "Apply script not found at ${USER_APPLY_SCRIPT}. Theme application skipped."
         fi
     fi
 
