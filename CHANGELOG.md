@@ -16,6 +16,21 @@ separate defects below shipped behind a pin nobody noticed was old.
 
 ## [Unreleased]
 
+### Fixed
+- **The last-resort wallpaper fallback pointed at a directory that has not
+  existed since the rename.** Line 5 of the shipped `Colors.qml` is the path
+  the apply script falls back to, and it still named
+  `~/.config/ii-sddm-theme/default-background/background.png`. The ii-matugen
+  mode reaches it only when everything else has failed, but **matugen-only has
+  no `generate_settings.py`** — so on a fresh install, before matugen has
+  substituted the real wallpaper into the template, that line was its only
+  wallpaper source and the apply failed outright.
+- The shipped guides told users to run the apply script **with sudo** at the
+  same pre-rename path. It neither needs sudo nor lives there any more.
+- `tests/lint_theme_name_paths.py` fails on any shipped file naming the old
+  config directory, and checks the fallback names a file this repo actually
+  ships — a correctly-spelled path to a missing file fails just as quietly.
+
 ## [0.3.0] — 2026-08-09
 
 ### Changed
